@@ -1,6 +1,7 @@
 """Single-controller GLM-5.4 prefill and decode. No HTTP or per-request model load."""
 
 import os
+import math
 import time
 from copy import deepcopy
 from itertools import count
@@ -119,11 +120,52 @@ class GLM54Worker:
         finally:
             self._lock.release()
 
-    def _run(self, ids, limit, ignore):
+    def score(self, prompt_ids, output_ids):
+        """Teacher-force a candidate trajectory on an independent, frozen engine.
+
+        Raw log probabilities differ from logits by one constant per position.
+        vLLM returns the observed prompt token as well as the top-1 token.
+        """
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("GLM-5.4 worker already has an active request")
+        try:
+            if not self.health():
+                raise RuntimeError("GLM-5.4 worker is closed or unhealthy")
+            cfg = self.engine.vllm_config
+            if (cfg.cache_config.enable_prefix_caching or cfg.speculative_config is not None
+                    or cfg.model_config.logprobs_mode != "raw_logprobs"):
+                raise ValueError("judge requires raw logprobs, no prefix cache and no speculation")
+            for row in (prompt_ids, output_ids):
+                if (not isinstance(row, list) or not row
+                        or any(type(t) is not int or not 0 <= t < self._vocab for t in row)):
+                    raise ValueError("invalid judge token IDs")
+            ids = prompt_ids + output_ids
+            if len(ids) + 1 > self._capacity:
+                raise ValueError("reserve one extra context slot for the judge")
+            scores = self._run(ids, 1, True, scoring=True)
+            if len(scores) != len(ids):
+                raise ValueError("incomplete prompt logprobs")
+            gaps = []
+            for i, token in enumerate(output_ids, len(prompt_ids)):
+                row = scores[i]
+                if (not row or token not in row or not any(v.rank == 1 for v in row.values())
+                        or any(not math.isfinite(v.logprob) for v in row.values())):
+                    raise ValueError(f"missing or invalid reference scores at position {i}")
+                best = max(v.logprob for v in row.values() if v.rank == 1)
+                if best < row[token].logprob:
+                    raise ValueError("inconsistent reference rank")
+                gaps.append(best - row[token].logprob)
+            return gaps
+        finally:
+            self._lock.release()
+
+    def _run(self, ids, limit, ignore, *, scoring=False):
         engine = self.engine
         prompt = self._tokens_input(ids)
         params = self._params(temperature=0.0, max_tokens=limit, ignore_eos=ignore,
-                              detokenize=False, output_kind=self._delta)
+                              detokenize=False, output_kind=self._delta,
+                              **({"prompt_logprobs": 1} if scoring else {}))
+        scores = []
         rid = f"glm54-{next(self._ids)}"
         output, deliveries, hits = [], [], None
 
@@ -149,6 +191,8 @@ class GLM54Worker:
                 if len(rows) != 1 or rows[0].request_id != rid or len(rows[0].outputs) != 1:
                     raise RuntimeError("unexpected request or sequence in single-request GLM-5.4 output")
                 row = rows[0]
+                if scoring and row.prompt_logprobs:
+                    scores.extend(row.prompt_logprobs)
                 seq = row.outputs[0]
                 if row.num_cached_tokens is not None:
                     if (type(row.num_cached_tokens) is not int
@@ -185,6 +229,10 @@ class GLM54Worker:
             timer.join()
         if self._failed:
             raise TimeoutError(f"{rid} exceeded {self.timeout_s}s")
+        if scoring:
+            if hits != 0:
+                raise ValueError("require known zero judge prefix cache hits")
+            return scores
         spec = seq.spec_decode_metrics.to_dict() if seq.spec_decode_metrics is not None else None
         metrics = delivery_stats(deliveries, start, stamp, len(output))
         metrics["packets"] = [[(when - start) / 1e6, size] for when, size in deliveries]

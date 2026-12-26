@@ -102,10 +102,13 @@ class LocalDecoder(nn.Module):
             self.load_state_dict(torch.load(cfg.checkpoint, map_location="cpu", weights_only=True),
                                  strict=True)
 
-    def predict(self, x):
-        return F.linear(_rms(x[:, -1]), self.lm_head).argmax(-1)
+    def logits(self, hidden):
+        return F.linear(_rms(hidden), self.lm_head)
 
-    def prefill(self, ids, history, valid):
+    def predict(self, x):
+        return self.logits(x[:, -1]).argmax(-1)
+
+    def prefill(self, ids, history, valid, *, all_hidden=False):
         """Consume one request chunk. History is [1, layers, 2, heads, W, head_dim]."""
         b, n = ids.shape
         if b != 1 or history.size(0) != 1 or valid.size(0) != 1:
@@ -135,9 +138,9 @@ class LocalDecoder(nn.Module):
             weights = torch.softmax(logits, dim=-1, dtype=torch.float32).to(x.dtype)
             attended = (weights @ pairs(all_v)).reshape(b, h, n+pad, -1)
             x = block.finish(x, attended)
-        # Return only the last hidden state. Vocabulary projection waits for
-        # the last chunk of the request.
-        return x[:, n-1:n], torch.stack(updated, dim=1), (valid+n).clamp_max(w)
+        # Only teacher forcing needs intermediate positions. Exclude tile padding.
+        hidden = x[:, :n] if all_hidden else x[:, n-1:n]
+        return hidden, torch.stack(updated, dim=1), (valid+n).clamp_max(w)
 
     def decode(self, ids, history, valid):
         """Shape-stable one-token path. No host reads or data-dependent loops."""
