@@ -138,6 +138,13 @@ class GLM54Controller(unittest.TestCase):
             worker.infer({"prompt": [1, 2], "max_tokens": 1})
         self.assertFalse(worker.health())
 
+    def test_later_zero_cannot_hide_a_cache_hit(self):
+        worker = self.make()
+        self.backend.step.side_effect = [packet([1], hits=2), packet([2], hits=0, reason="length")]
+        with self.assertRaisesRegex(RuntimeError, "cache accounting"):
+            worker.infer({"prompt": [1, 2], "max_tokens": 2})
+        self.backend.abort_request.assert_called_once()
+
     def test_timeout_wakes_sync_mp_queue(self):
         self.options["timeout_s"] = 0.05
         worker = self.make()

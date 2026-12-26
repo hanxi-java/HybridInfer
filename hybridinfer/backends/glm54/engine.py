@@ -151,6 +151,10 @@ class GLM54Worker:
                 row = rows[0]
                 seq = row.outputs[0]
                 if row.num_cached_tokens is not None:
+                    if (type(row.num_cached_tokens) is not int
+                            or not 0 <= row.num_cached_tokens <= len(ids)
+                            or (hits is not None and hits != row.num_cached_tokens)):
+                        raise RuntimeError("inconsistent prefix cache accounting across deliveries")
                     hits = row.num_cached_tokens
                 if seq.token_ids:
                     deliveries.append((stamp, len(seq.token_ids)))
@@ -166,8 +170,8 @@ class GLM54Worker:
                 raise RuntimeError(f"incomplete GLM-5.4 generation: {seq.finish_reason}")
             if any(type(t) is not int or not 0 <= t < self._vocab for t in output):
                 raise RuntimeError("invalid generated token ID")
-            if row.prompt_token_ids != ids or (hits is not None and (type(hits) is not int or not 0 <= hits <= len(ids))):
-                raise RuntimeError("prompt or cache accounting mismatch")
+            if row.prompt_token_ids != ids:
+                raise RuntimeError("prompt mismatch")
         except BaseException as exc:
             try:
                 engine.abort_request([rid])
