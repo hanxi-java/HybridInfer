@@ -120,7 +120,8 @@ def acceptance(spec):
             raise ValueError("accepted count and histogram disagree")
     if proposed is None or accepted is None:
         return None
-    if accepted > proposed or (hist and proposed > sum(hist)):
+    steps = spec.get("num_spec_steps")
+    if accepted > proposed or (hist and proposed > sum(hist)) or (steps is not None and proposed > steps):
         raise ValueError("invalid MTP1 draft counts")
     return dict(proposed=proposed, accepted=accepted, rate=accepted / proposed if proposed else None)
 

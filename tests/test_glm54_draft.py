@@ -18,6 +18,10 @@ module.loader.exec_module(draft)
 
 
 class DraftTests(unittest.TestCase):
+    def test_mtp1_proposals_cannot_exceed_steps_without_histogram(self):
+        with self.assertRaises(ValueError):
+            draft.acceptance(dict(num_spec_steps=1, num_draft_tokens=20, num_accepted_draft_tokens=10))
+
     def setUp(self):
         temp = TemporaryDirectory(dir=Path(__file__).parent)
         self.addCleanup(temp.cleanup)
