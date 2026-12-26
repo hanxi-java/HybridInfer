@@ -112,3 +112,23 @@ python -m hybridrsi optimize ../trial/optimization.json
 [可选适配器](hybridinfer/tpot41_backend.py) 对接独立安装的 [TPOT41](https://github.com/HiC4Sh1e/tpot41/tree/0a3430056ca5e9c3c9a88d3c5df6798c5f154543)。在其原生环境完成算子编译、设备设置与八进程 HCCL 初始化，将其根目录放入模块搜索路径，各 rank 调用 `create({"model_dir": ...})`，再以相同顺序向每个 rank 传递同一请求。调用者负责分词、广播和销毁进程组。适配器拒绝会被截断的输入。
 
 该路径保留原引擎的单请求限制，只做接口桥接。它不具备上述小模型的批处理、快照和 512K 输入加输出的能力。本仓库不分发外部算子、权重或原始数据。参见 [演进记录](EVOLUTION.md)。
+
+## GLM-5.4 混布单请求实验
+
+在已验证版本的 vLLM、Ascend 插件和 GLM-5.4 权重环境中，使用 `hybridinfer.create` 传入 `model="glm54"`、`backend="vllm_ascend"` 以及独立的 `engine_args` 字典。后者的 `model` 填容器内权重路径。复用同一个 worker，结束时调用 `close()`。先确认实际卡数、显存及通信拓扑。多机实验只在主节点调用一次，其他节点须先准备匹配的 headless 进程。不要通过 torchrun 多次启动控制器。
+
+```python
+import json
+import hybridinfer
+
+with open("base.json", encoding="utf-8") as f:
+    args = json.load(f)["engine_args"]
+worker = hybridinfer.create(dict(model="glm54", backend="vllm_ascend", engine_args=args))
+try:
+    result = worker.infer(dict(prompt=[14978], max_tokens=8, ignore_eos=True))
+    print(result["token_ids"], result["hits"], result["metrics"])
+finally:
+    worker.close()
+```
+
+预填充和生成共用同一组权重与 KV，由 vLLM 负责调度。主机从提交开始计时，到最后一次非空 token 交付结束，分词、最终解码及模型启动不计入。投机解码同包交付的 token 间隔为零，包间隔与解码轮时延分别统计。超时后关闭 worker 并重新创建。正式四组测试请在 HybridRSI 中关闭前缀缓存，记录真实命中数并固定输入 ID。

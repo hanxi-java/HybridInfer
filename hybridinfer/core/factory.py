@@ -19,6 +19,7 @@ _MODULES = {
     ("ds41", "tpot41"): "hybridinfer.backends.tpot41",
     ("ds41", "vllm_ascend_model"): "hybridinfer.backends.vllm_ascend.rank",
     ("ds41", "vllm_ascend"): "hybridinfer.backends.vllm_ascend",
+    ("glm54", "vllm_ascend"): "hybridinfer.backends.glm54",
 }
 
 
