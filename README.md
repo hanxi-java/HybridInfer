@@ -175,3 +175,9 @@ python hybridinfer/backends/glm54/draft.py diagnose --config draft-pair/B.json -
 ```
 
 `draft.py` 第 128–194 行只统计 B1、两行且允许解码图的调用，按新建引擎的连续请求序号排除每组预热。仅 `FULL` 返回计作已观察到回放，`NONE` 和 `PIECEWISE` 单列，具体回退原因需查看运行时分派。缺失跟踪时计数为 null。检查器核对配置摘要和请求序号，但无法区分同配置另一次运行的整份跟踪，需将跟踪和报告按进程成对保存。它不验证设备执行完成、精度或速度。对照 A 应无草稿图回放。B 的每个正式请求应有独立的回放证据。诊断输出不参与性能排名。
+
+## 双机 TP16 预检
+
+控制节点与从节点读取相同的 HybridRSI 配置。指定 nnodes=2、tensor_parallel_size=16、DP=PP=PCP=DCP=1、明确的 master_addr、master_port 及 enable_prefix_caching=false。在各节点执行 `python -m hybridinfer.backends.glm54.node --config base.json --rank 1` 或 `--rank 0`，确认两边摘要一致。预览不加载模型。设备分配、网络连通、NPU 后端构建与八卡可见性要另行确认。
+
+在两端设置各自的 VLLM_HOST_IP 与 HCCL_IF_IP。先在从节点为上面的 rank 1 命令添加 `--run`，再在主节点为 rank 0 命令添加 `--run`，生成 8 个 token 做联通测试。每次正式评测重新启动 rank 1，主节点用 HybridRSI 的正式命令替代冒烟测试。每次都要检查进程退出和设备释放。无须启动 HTTP 或代理。
