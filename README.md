@@ -132,3 +132,46 @@ finally:
 ```
 
 预填充和生成共用同一组权重与 KV，由 vLLM 负责调度。主机从提交开始计时，到最后一次非空 token 交付结束，分词、最终解码及模型启动不计入。投机解码同包交付的 token 间隔为零，包间隔与解码轮时延分别统计。超时后关闭 worker 并重新创建。正式四组测试请在 HybridRSI 中关闭前缀缓存，记录真实命中数并固定输入 ID。
+
+## GLM-5.4 B1 的 MTP1 草稿图消融
+
+在 HybridInfer 根目录执行。将现场已核验的 HybridRSI 配置保存为 `base.json`，沿用真实 `model_id`、`device`、`topology` 和 `engine_args` 中的权重路径、精度、量化、并行度、种子与分块预算。显式设置 `max_model_len >= 132096`，两侧固定 `max_num_batched_tokens`，不另设 `max_num_scheduled_tokens`。`dtype` 和 `kv_cache_dtype` 应使用实际类型，禁用 auto。若基线强制目标 eager、开启前缀复用、配置外部 KV 或指定其他投机方法，应先解决冲突。输出目录需为新目录。
+
+```bash
+python hybridinfer/backends/glm54/draft.py make --config base.json --out-dir draft-pair
+python -m unittest discover -s tests -p test_glm54_draft.py -v
+```
+
+`hybridinfer/backends/glm54/draft.py` 第 12–13、45–96、197–227 行生成可复现的 `A.json` 与 `B.json` 并打印 HybridRSI 使用的配置摘要。两侧均固定 DP=PP=1、B1、分块预填充、无前缀复用、目标 `FULL_DECODE_ONLY`、`method=mtp` 和一步草稿。唯一差异是 `engine_args.speculative_config.enforce_eager`，A 为 true，B 为 false。运行时还需核对实际目标图模式和有效配置。B 允许草稿图，仍可能回退。
+
+用相同的四组普通请求依次运行 A 与 B。输入与输出 token 数依次为 4096/2048、16384/1024、65536/1024、131072/1024。两侧应各自与同一稳定参考核对完整输入和输出 ID 摘要及零前缀命中。只做接受率诊断时，直接读 HybridRSI 的四组报告。
+
+```bash
+python hybridinfer/backends/glm54/draft.py diagnose --config draft-pair/B.json --report B-report.json
+```
+
+`draft.py` 第 99–125 行按每个正式请求的接受草稿数除以提议草稿数。MTP1 的直方图第二项也能给出接受数。分母缺失或为零时没有有效比率。上游 vLLM `65ada0c40e` 的 `vllm/v1/metrics/stats.py` 第 414–441 行定义这些字段。流式包数、捕图成功和启动日志均不能证明草稿回放。
+
+### 单独复测路径
+
+可选跟踪会产生额外 I/O。只在独立诊断进程启用，正式计时移除。以下插入位置对应研究版 vLLM `65ada0c40e`，使用其他镜像前应核对实现。vLLM-Ascend `c85e6f724` 的 `vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py` 第 215–218、409–434 行在一步草稿下只捕获名为 prefill 的阶段。上游 `vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py` 第 186–196、228–252 行在解码时亦调用这个阶段的图，然后直接返回。
+
+仅在全局 rank 0、同一诊断进程中初始化一次。将两个路径替换为该次运行的配置和全新跟踪文件绝对路径。其他 rank 将 `record` 置为 `None`。
+
+```python
+from hybridinfer.backends.glm54.draft import trace_writer
+record = trace_writer("/run/draft-pair/B.json", "/run/B-trace.jsonl")
+```
+
+在上述上游 `speculator.py` 第 247 行 `self.on_prefill_end(num_reqs)` 之后、返回之前调用。保证回调可见且仅在对应的目标依赖草稿路径调用。
+
+```python
+if record is not None and not dummy_run and not is_profile:
+    record(input_batch, prefill_batch_desc)
+```
+
+```bash
+python hybridinfer/backends/glm54/draft.py diagnose --config draft-pair/B.json --report B-diagnostic.json --trace B-trace.jsonl
+```
+
+`draft.py` 第 128–194 行只统计 B1、两行且允许解码图的调用，按新建引擎的连续请求序号排除每组预热。仅 `FULL` 返回计作已观察到回放，`NONE` 和 `PIECEWISE` 单列，具体回退原因需查看运行时分派。缺失跟踪时计数为 null。检查器核对配置摘要和请求序号，但无法区分同配置另一次运行的整份跟踪，需将跟踪和报告按进程成对保存。它不验证设备执行完成、精度或速度。对照 A 应无草稿图回放。B 的每个正式请求应有独立的回放证据。诊断输出不参与性能排名。
