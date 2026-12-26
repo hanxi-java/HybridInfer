@@ -1,5 +1,14 @@
 # HybridInfer
 
+## 给 HybridRSI 提供逐 token 参考打分
+
+冻结一份引擎和权重，在独立进程调用 `worker.score(prompt_ids, output_ids)`。两个参数都是非空 token ID 列表，后者必须取自候选实际提交的输出。返回的第 i 项是参考实现以完整提示和候选前 i 个输出为前缀时的最大 logit 减去第 i 个输出的 logit。阈值、复测和晋级由 HybridRSI 控制。只在计时结束后启动参考进程。
+
+- `hybridinfer.fitness.LocalWorker(options, packed_decode=False)` 用本地小模型验证协议。它的 `infer` 接受固定长度的贪心请求，`score` 从空状态按块做因果前向。可在 CPU 上运行 `python -m unittest discover -s tests -p "test_fitness.py" -v`。
+- `GLM54Worker` 的参考进程固定同一检查点，关闭前缀缓存和投机解码，使用 `logprobs_mode="raw_logprobs"`。用完整轨迹作为提示，取每个候选位置的实际词与 top-1 的对数概率之差。两项归一化常数相消。vLLM 还要生成一个丢弃的 token，必须为它预留上下文。确认后端支持 `prompt_logprobs=1`，缺失排名、词元、零命中证据或有限分值会中止打分。普通 `infer` 不采集概率。用 `python -m unittest discover -s tests -p "test_glm54_engine.py" -v` 验证控制器合同。
+
+量化场景的判据针对冻结参考实际加载的量化模型。不要把通过判据解释为与原始高精度模型等价。两个工作器都需要在 finally 中调用 `close()`。
+
 **[TPOT41 五核更新、每轮 ITL 与分摊复测](benchmarks/DS41-TPOT41-UPDATE.md)**　单请求使用 `tpot41_profile="five"` 选择本地五核图。长序列实验用 `five_rows`。附 6K 至 256K 独立对照、至 512K 的同进程交替测试和默认配置的输出限制。
 
 **[缓存重建诊断、算子和组图对齐](benchmarks/DS41-CACHE-ALIGNMENT.md)**　固定独立进程首组答案，逐枚比较非重复中英文探针。附带原版与直调的页表、分层摘要和八卡采样方法。

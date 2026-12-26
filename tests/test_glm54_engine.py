@@ -105,6 +105,51 @@ class GLM54Controller(unittest.TestCase):
         self.assertEqual(worker.infer({"prompt": [1, 2], "max_tokens": 1})["text"], "")
         self.assertFalse(hasattr(self.launch.call_args.args[0], "per_request_spec_decode_metrics"))
 
+    def make_judge(self):
+        cfg = self.backend.vllm_config
+        cfg.cache_config = NS(enable_prefix_caching=False)
+        cfg.speculative_config = None
+        cfg.model_config.logprobs_mode = "raw_logprobs"
+        return self.make()
+
+    def test_score_teacher_forces_after_a_flip(self):
+        worker = self.make_judge()
+        result = packet([7], prompt=(1, 2, 8, 9), hits=0, reason="length")
+        result[0].prompt_logprobs = [
+            None, {2: NS(logprob=-100, rank=2)},
+            {7: NS(logprob=-2., rank=1), 8: NS(logprob=-2.25, rank=2)},
+            {9: NS(logprob=-3., rank=1)},
+        ]
+        self.backend.step.return_value = result
+        self.assertEqual(worker.score([1, 2], [8, 9]), [.25, 0])
+        _, prompt, params = self.backend.add_request.call_args.args
+        self.assertEqual(prompt["prompt_token_ids"], [1, 2, 8, 9])
+        self.assertEqual((params.prompt_logprobs, params.max_tokens), (1, 1))
+
+    def test_score_requires_all_finite_positions_and_top1(self):
+        worker = self.make_judge()
+        for i, tail in enumerate(([], [None], [{8: NS(logprob=0., rank=2)}],
+                                  [{8: NS(logprob=float("nan"), rank=1)}],
+                                  [{7: NS(logprob=-1., rank=1)}])):
+            result = packet([1], rid=f"glm54-{i}", prompt=(1, 8), hits=0, reason="length")
+            result[0].prompt_logprobs = [None, *tail]
+            self.backend.step.return_value = result
+            with self.assertRaises(ValueError):
+                worker.score([1], [8])
+
+    def test_score_refuses_invalid_judge_or_ids(self):
+        worker = self.make_judge()
+        for bad in ([], [True], [-1], [256], [0] * 31):
+            with self.assertRaises(ValueError):
+                worker.score([1], bad)
+        cfg = self.backend.vllm_config
+        for obj, key, bad in ((cfg, "speculative_config", {}),
+                              (cfg.cache_config, "enable_prefix_caching", True),
+                              (cfg.model_config, "logprobs_mode", "processed_logits")):
+            with patch.object(obj, key, bad), self.assertRaises(ValueError):
+                worker.score([1], [8])
+        self.backend.add_request.assert_not_called()
+
     def test_invalid_topology_rejected_before_launch(self):
         for change in ({"node_rank": 1}, {"data_parallel_size": 2}, {"pipeline_parallel_size": 2},
                        {"stream_interval": 2}, {"distributed_executor_backend": "ray"}, {"kv_transfer_config": {}}):
